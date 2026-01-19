@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(chmod +x \"C:\\\\Users\\\\yodac\\\\Documents\\\\Claude-Projects\\\\automails\\\\scripts\\\\*.sh\")",
+      "Bash(claude mcp add --transport stdio n8n -- py -u \"C:\\\\Users\\\\yodac\\\\n8n_mcp_clean.py\")",
+      "mcp__n8n__list_workflows",
+      "mcp__n8n__get_workflow",
+      "Bash(git init:*)",
+      "Bash(git branch:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)"
+    ]
+  }
+}

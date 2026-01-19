@@ -1,0 +1,318 @@
+{
+  "name": "AutoMails Daily Report",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 100,
+        "filters": {
+          "q": "is:unread in:inbox newer_than:1d"
+        },
+        "options": {
+          "format": "full"
+        }
+      },
+      "id": "gmail-get",
+      "name": "Gmail - Get Messages",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [220, 0],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "",
+          "name": "Gmail AutoMails"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT gmail_id FROM processed_emails"
+      },
+      "id": "sqlite-check",
+      "name": "SQLite - Check Processed",
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [440, 0],
+      "credentials": {
+        "sqlite": {
+          "id": "",
+          "name": "SQLite AutoMails"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Récupérer les IDs déjà traités depuis SQLite\nconst processedIdsNode = $('SQLite - Check Processed').all();\nconst processedIds = processedIdsNode.map(item => item.json.gmail_id);\n\n// Récupérer tous les emails depuis Gmail\nconst gmailNode = $('Gmail - Get Messages').all();\n\n// Filtrer les emails non encore traités\nconst newEmails = gmailNode.filter(email => {\n  return !processedIds.includes(email.json.id);\n});\n\n// Si aucun nouvel email, retourner un message spécial\nif (newEmails.length === 0) {\n  return [{\n    json: {\n      no_new_emails: true,\n      message: \"Aucun nouvel email à traiter\"\n    }\n  }];\n}\n\n// Retourner les nouveaux emails\nreturn newEmails;"
+      },
+      "id": "filter-new",
+      "name": "Filter New Emails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 0]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "split-batches",
+      "name": "Split In Batches",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [880, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-3-5-haiku-20241022\",\n  \"max_tokens\": 300,\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Tu es un assistant de classification d'emails professionnel. Analyse cet email et classe-le dans UNE des 5 catégories suivantes :\\n\\n🔴 CRITIQUE : Panne, incident, problème bloquant production, urgence absolue (<2h)\\n🟠 URGENT : Deadline proche (aujourd'hui/demain), décision rapide nécessaire (<24h)\\n🟡 IMPORTANT : Action nécessaire mais pas urgente, suivi projet\\n🔵 INFORMATIF : Pas d'action requise, newsletter, notification, confirmation\\n⚫ SPAM : Marketing, publicité, non sollicité\\n\\nEmail à analyser:\\nExpéditeur: {{ $json.payload?.headers?.find(h => h.name === 'From')?.value || 'Inconnu' }}\\nSujet: {{ $json.payload?.headers?.find(h => h.name === 'Subject')?.value || 'Sans sujet' }}\\nCorps: {{ $json.snippet || '' }}\\nDate: {{ $json.internalDate }}\\n\\nRéponds UNIQUEMENT au format JSON suivant (sans markdown, sans ```json):\\n{\\n  \\\"urgency\\\": \\\"CRITIQUE|URGENT|IMPORTANT|INFORMATIF|SPAM\\\",\\n  \\\"reason\\\": \\\"Explication courte (max 15 mots)\\\",\\n  \\\"action\\\": \\\"Action suggérée ou 'Aucune'\\\"\\n}\"\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "claude-classify",
+      "name": "Claude - Classify Email",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1100, 0],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Anthropic Claude API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Récupérer la réponse de Claude\nconst claudeResponse = $input.item.json;\n\n// Extraire le texte de la réponse\nconst responseText = claudeResponse.content?.[0]?.text || '{}';\n\n// Parser le JSON\nlet classification;\ntry {\n  classification = JSON.parse(responseText);\n} catch (error) {\n  // Si erreur de parsing, mettre en INFORMATIF par défaut\n  classification = {\n    urgency: \"INFORMATIF\",\n    reason: \"Erreur de classification\",\n    action: \"Vérifier manuellement\"\n  };\n}\n\n// Récupérer les données de l'email original\nconst emailData = $('Split In Batches').item.json;\n\n// Extraire les informations utiles\nconst headers = emailData.payload?.headers || [];\nconst from = headers.find(h => h.name === 'From')?.value || 'Inconnu';\nconst subject = headers.find(h => h.name === 'Subject')?.value || 'Sans sujet';\nconst date = new Date(parseInt(emailData.internalDate || Date.now()));\n\n// Retourner l'email avec sa classification\nreturn {\n  json: {\n    gmail_id: emailData.id,\n    from: from,\n    subject: subject,\n    date: date.toISOString(),\n    time: date.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),\n    urgency: classification.urgency || 'INFORMATIF',\n    reason: classification.reason || '',\n    action: classification.action || 'Aucune'\n  }\n};"
+      },
+      "id": "parse-classification",
+      "name": "Parse Classification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1320, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Récupérer tous les emails classifiés\nconst allEmails = $input.all();\n\n// Initialiser les catégories\nconst categories = {\n  CRITIQUE: [],\n  URGENT: [],\n  IMPORTANT: [],\n  INFORMATIF: [],\n  SPAM: []\n};\n\n// Collecter les IDs pour insertion SQLite\nconst processedIds = [];\n\n// Grouper par urgence\nallEmails.forEach(email => {\n  const urgency = email.json.urgency;\n  if (categories[urgency]) {\n    categories[urgency].push(email.json);\n  }\n  if (email.json.gmail_id) {\n    processedIds.push(email.json.gmail_id);\n  }\n});\n\n// Trier chaque catégorie par heure (plus récent en premier)\nObject.keys(categories).forEach(key => {\n  categories[key].sort((a, b) => new Date(b.date) - new Date(a.date));\n});\n\n// Retourner les catégories\nreturn {\n  json: {\n    categories: categories,\n    total: allEmails.length,\n    processedIds: processedIds,\n    counts: {\n      CRITIQUE: categories.CRITIQUE.length,\n      URGENT: categories.URGENT.length,\n      IMPORTANT: categories.IMPORTANT.length,\n      INFORMATIF: categories.INFORMATIF.length,\n      SPAM: categories.SPAM.length\n    }\n  }\n};",
+        "mode": "runOnceForAllItems"
+      },
+      "id": "aggregate",
+      "name": "Aggregate by Urgency",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1540, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $input.item.json;\nconst categories = data.categories;\nconst counts = data.counts;\n\n// Date du jour\nconst today = new Date().toLocaleDateString('fr-FR', {\n  weekday: 'long',\n  year: 'numeric',\n  month: 'long',\n  day: 'numeric'\n});\n\n// Début du message\nlet message = `📊 *RÉSUMÉ EMAILS NON-LUS*\\n${today}\\n\\n`;\n\n// Fonction helper pour formater une liste d'emails\nfunction formatEmailList(emails, maxCount = 10) {\n  if (emails.length === 0) return '';\n\n  let text = '';\n  const displayCount = Math.min(emails.length, maxCount);\n\n  for (let i = 0; i < displayCount; i++) {\n    const email = emails[i];\n    // Tronquer le sujet si trop long\n    const subject = email.subject.length > 50\n      ? email.subject.substring(0, 50) + '...'\n      : email.subject;\n    const fromName = email.from.split('<')[0].trim() || email.from;\n    text += `- [${fromName}] ${subject} (${email.time})\\n`;\n  }\n\n  if (emails.length > maxCount) {\n    text += `_... et ${emails.length - maxCount} autre(s)_\\n`;\n  }\n\n  return text;\n}\n\n// CRITIQUE\nmessage += `🔴 *CRITIQUE (${counts.CRITIQUE})*\\n`;\nif (counts.CRITIQUE > 0) {\n  message += formatEmailList(categories.CRITIQUE);\n} else {\n  message += '_Aucun_\\n';\n}\nmessage += '\\n';\n\n// URGENT\nmessage += `🟠 *URGENT (${counts.URGENT})*\\n`;\nif (counts.URGENT > 0) {\n  message += formatEmailList(categories.URGENT);\n} else {\n  message += '_Aucun_\\n';\n}\nmessage += '\\n';\n\n// IMPORTANT\nmessage += `🟡 *IMPORTANT (${counts.IMPORTANT})*\\n`;\nif (counts.IMPORTANT > 0) {\n  message += formatEmailList(categories.IMPORTANT, 5);\n} else {\n  message += '_Aucun_\\n';\n}\nmessage += '\\n';\n\n// INFORMATIF (résumé seulement)\nmessage += `🔵 *INFORMATIF (${counts.INFORMATIF})*\\n`;\nif (counts.INFORMATIF > 0) {\n  message += `_${counts.INFORMATIF} email(s) informatif(s)_\\n`;\n} else {\n  message += '_Aucun_\\n';\n}\nmessage += '\\n';\n\n// SPAM (compteur seulement)\nmessage += `⚫ *SPAM (${counts.SPAM})*\\n`;\nif (counts.SPAM > 0) {\n  message += `_${counts.SPAM} email(s) indésirable(s)_\\n`;\n} else {\n  message += '_Aucun_\\n';\n}\nmessage += '\\n';\n\n// Priorités du jour (top 3)\nmessage += `💡 *PRIORITÉS DU JOUR:*\\n`;\nconst priorities = [\n  ...categories.CRITIQUE.slice(0, 3),\n  ...categories.URGENT.slice(0, 3),\n  ...categories.IMPORTANT.slice(0, 3)\n].slice(0, 3);\n\nif (priorities.length > 0) {\n  priorities.forEach((email, index) => {\n    const shortSubject = email.subject.length > 35 ? email.subject.substring(0, 35) + '...' : email.subject;\n    message += `${index + 1}. ${shortSubject} - ${email.action}\\n`;\n  });\n} else {\n  message += `_Aucune priorité aujourd'hui_\\n`;\n}\n\nmessage += '\\n🔗 [Ouvrir Gmail](https://mail.google.com/mail/u/0/#inbox)';\n\n// Vérifier la taille (limite Telegram: 4096 caractères)\nif (message.length > 4000) {\n  message = message.substring(0, 3950) + '\\n\\n_[Message tronqué - trop long]_';\n}\n\nreturn {\n  json: {\n    message: message,\n    totalEmails: data.total,\n    processedIds: data.processedIds\n  }\n};"
+      },
+      "id": "format-message",
+      "name": "Format Telegram Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1760, 0]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": {
+          "parse_mode": "Markdown"
+        }
+      },
+      "id": "telegram-send",
+      "name": "Telegram - Send Message",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1980, 0],
+      "credentials": {
+        "telegramApi": {
+          "id": "",
+          "name": "Telegram AutoMails Bot"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.processedIds.map(id => `INSERT OR IGNORE INTO processed_emails (gmail_id, processed_at) VALUES ('${id}', datetime('now'))`).join('; ') }}"
+      },
+      "id": "sqlite-insert",
+      "name": "SQLite - Insert Processed",
+      "type": "n8n-nodes-base.sqlite",
+      "typeVersion": 1,
+      "position": [2200, 0],
+      "credentials": {
+        "sqlite": {
+          "id": "",
+          "name": "SQLite AutoMails"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Get Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Get Messages": {
+      "main": [
+        [
+          {
+            "node": "SQLite - Check Processed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SQLite - Check Processed": {
+      "main": [
+        [
+          {
+            "node": "Filter New Emails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter New Emails": {
+      "main": [
+        [
+          {
+            "node": "Split In Batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split In Batches": {
+      "main": [
+        [
+          {
+            "node": "Claude - Classify Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Aggregate by Urgency",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude - Classify Email": {
+      "main": [
+        [
+          {
+            "node": "Parse Classification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Classification": {
+      "main": [
+        [
+          {
+            "node": "Split In Batches",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate by Urgency": {
+      "main": [
+        [
+          {
+            "node": "Format Telegram Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Telegram Message": {
+      "main": [
+        [
+          {
+            "node": "Telegram - Send Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram - Send Message": {
+      "main": [
+        [
+          {
+            "node": "SQLite - Insert Processed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": "automails-template"
+  }
+}
