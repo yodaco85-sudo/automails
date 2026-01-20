@@ -8,7 +8,12 @@
       "Bash(git init:*)",
       "Bash(git branch:*)",
       "Bash(git add:*)",
-      "Bash(git commit:*)"
+      "Bash(git commit:*)",
+      "Bash(gh repo create:*)",
+      "Bash(where:*)",
+      "Bash(winget install:*)",
+      "Bash(\"/c/Program Files/GitHub CLI/gh.exe\" auth status)",
+      "Bash(\"/c/Program Files/GitHub CLI/gh.exe\" repo create automails --public --source=. --remote=origin --description \"Assistant email IA avec classification automatique et résumé quotidien Telegram \\(Gmail + Claude AI + n8n\\)\" --push)"
     ]
   }
 }
